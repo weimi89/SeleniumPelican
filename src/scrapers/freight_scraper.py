@@ -585,69 +585,12 @@ class FreightScraper(ImprovedBaseScraper):
                 self.logger.info(f"✅ 已點擊發票號碼 {invoice_no} 的連結")
                 time.sleep(Timeouts.PAGE_LOAD)
             else:
-                self.logger.warning(
-                    f"⚠️ 找不到發票號碼 {invoice_no} 的連結，將嘗試 data-fileblob 方法",
-                    operation="search",
-                )
+                # 不可改抓目前頁面的 data-fileblob：那是其他發票或清單的內容，會存成這張發票的檔名
+                self.logger.error(f"❌ 找不到發票號碼 {invoice_no} 的連結，無法下載")
+                return []
 
-            downloaded_files = []
             record_id = record["record_id"]
-
-            # 只有在沒有找到連結時才需要設定月份（此時在主查詢頁面）
-            # 如果有連結並成功點擊，已經進入詳細頁面，可直接提取 data-fileblob
-            if not found_link:
-                self.logger.info(f"📅 在主查詢頁面填入查詢月份...", operation="search")
-                try:
-                    # 使用指定的月份範圍
-                    if self.start_month and self.end_month:
-                        start_month = self.start_month
-                        end_month = self.end_month
-                    else:
-                        # 預設值（上個月）
-                        start_month_str, end_month_str = self.get_default_date_range()
-                        start_month = start_month_str
-                        end_month = end_month_str
-
-                    # 找到月份輸入框
-                    date_inputs = self.driver.find_elements(
-                        By.CSS_SELECTOR, 'input[type="text"]'
-                    )
-                    if len(date_inputs) >= 2:
-                        # 填入開始月份
-                        date_inputs[0].clear()
-                        date_inputs[0].send_keys(start_month)
-                        self.logger.info(f"✅ 已填入開始月份: {start_month}")
-
-                        # 填入結束月份
-                        date_inputs[1].clear()
-                        date_inputs[1].send_keys(end_month)
-                        self.logger.info(f"✅ 已填入結束月份: {end_month}")
-                    elif len(date_inputs) >= 1:
-                        # 只有一個月份輸入框，填入查詢月份
-                        date_inputs[0].clear()
-                        date_inputs[0].send_keys(start_month)
-                        self.logger.info(
-                            f"✅ 已填入查詢月份: {start_month}", operation="search"
-                        )
-
-                    # 點擊查詢按鈕
-                    try:
-                        query_button = self.driver.find_element(
-                            By.CSS_SELECTOR, 'input[value*="查詢"]'
-                        )
-                        query_button.click()
-                        self.logger.info(f"✅ 已點擊查詢按鈕", operation="search")
-                        time.sleep(Timeouts.PAGE_LOAD)
-                    except Exception:
-                        self.logger.warning(f"⚠️ 未找到查詢按鈕，跳過此步驟", operation="search")
-
-                except Exception as date_e:
-                    self.logger.warning(
-                        f"⚠️ 填入查詢月份失敗: {date_e}", error=str(date_e), operation="search"
-                    )
-            else:
-                # 成功點擊連結進入詳細頁面，不需要設定月份，直接提取數據
-                self.logger.info(f"✅ 已進入發票詳細頁面，準備提取數據...", operation="download")
+            self.logger.info(f"✅ 已進入發票詳細頁面，準備提取數據...", operation="download")
 
             # 直接從頁面提取 data-fileblob 數據並生成 Excel
             try:
@@ -839,11 +782,6 @@ class FreightScraper(ImprovedBaseScraper):
 
                             else:
                                 self.logger.error(f"❌ data-fileblob 中沒有找到數據陣列")
-                                # 如果連結也找不到，這是完全失敗
-                                if not found_link:
-                                    self.logger.error(
-                                        f"❌ 發票號碼 {invoice_no} 無法下載：連結未找到且 data-fileblob 無數據"
-                                    )
                                 return []
 
                         except json.JSONDecodeError as json_e:
@@ -871,13 +809,7 @@ class FreightScraper(ImprovedBaseScraper):
 
             except Exception as blob_e:
                 self.logger.error(f"❌ data-fileblob 提取失敗: {blob_e}", error=str(blob_e))
-                # 如果連結也找不到，說明兩種方法都失敗了
-                if not found_link:
-                    self.logger.error(
-                        f"❌ 發票號碼 {invoice_no} 無法下載：連結未找到且 data-fileblob 提取失敗"
-                    )
-                else:
-                    self.logger.info(f"🔄 程式無法提取數據，請檢查頁面是否正確載入")
+                self.logger.info(f"🔄 程式無法提取數據，請檢查頁面是否正確載入")
                 return []
 
         except Exception as e:
@@ -901,6 +833,15 @@ class FreightScraper(ImprovedBaseScraper):
                 "下載記錄", e, diagnostic_report=diagnostic_report
             )
             return []
+
+    def _return_to_invoice_list(self) -> None:
+        """從發票詳細頁回到發票清單（重新導航並以相同月份查詢）"""
+        assert self.driver is not None, "WebDriver must be initialized"
+        self.driver.switch_to.default_content()
+        self.navigate_to_query()
+        if not self.navigate_to_freight_page():
+            raise RuntimeError("無法回到發票清單頁")
+        self.set_date_range()
 
     def run_full_process(self) -> List[str]:
         """執行完整的自動化流程"""
@@ -945,8 +886,11 @@ class FreightScraper(ImprovedBaseScraper):
                 return []
 
             # 7. 下載每個記錄的Excel檔案
-            for record in records:
+            for index, record in enumerate(records):
                 try:
+                    # 下載前一張發票後停在它的詳細頁，必須回到清單才找得到下一張的連結
+                    if index > 0:
+                        self._return_to_invoice_list()
                     downloads = self.download_excel_for_record(record)
                     all_downloads.extend(downloads)
                 except Exception as download_e:
