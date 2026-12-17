@@ -28,6 +28,19 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 from .logging_config import get_logger
 
+# 所有模式都要停用的 Chrome 功能
+# HttpsUpgrades、HttpsFirstBalancedModeAutoEnable：宅配通網站只提供 HTTP，
+# 兩者缺一 Chrome 就會把網址自動改成 HTTPS，登入頁逾時打不開
+DISABLED_CHROME_FEATURES = (
+    "HttpsUpgrades",
+    "HttpsFirstBalancedModeAutoEnable",
+    "BlockInsecurePrivateNetworkRequests",
+    "DownloadBubble",
+    "DownloadBubbleV2",
+    "Translate",
+    "TranslateUI",
+)
+
 # 模組級別快取：避免每次初始化都重複檢測版本
 _version_cache: dict[str, Optional[str]] = {}
 _init_count: int = 0  # 追蹤初始化次數，用於減少重複日誌
@@ -366,9 +379,14 @@ def init_chrome_browser(
         chrome_options.add_experimental_option("excludeSwitches", ["enable-logging"])
         chrome_options.add_experimental_option("useAutomationExtension", False)
 
+        # Chrome 只採用最後一個 --disable-features，分開寫會互相覆蓋，必須合併成一個參數
+        disabled_features = list(DISABLED_CHROME_FEATURES)
+        if is_linux:
+            disabled_features.append("VizDisplayCompositor")
+        chrome_options.add_argument(f"--disable-features={','.join(disabled_features)}")
+
         # Ubuntu/Linux 平台特定優化
         if is_linux:
-            chrome_options.add_argument("--disable-features=VizDisplayCompositor")
             chrome_options.add_argument("--disable-software-rasterizer")
             chrome_options.add_argument("--disable-gpu")
             # 排程/cron 環境穩定性選項（無 DISPLAY、無 dbus 時也能正常啟動）
@@ -420,10 +438,7 @@ def init_chrome_browser(
 
             chrome_options.add_argument("--disable-web-security")
             chrome_options.add_argument("--allow-running-insecure-content")
-            chrome_options.add_argument("--disable-features=VizDisplayCompositor")
-            chrome_options.add_argument("--disable-features=BlockInsecurePrivateNetworkRequests")
             chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-            chrome_options.add_argument("--disable-features=DownloadBubble,DownloadBubbleV2")
             chrome_options.add_argument("--disable-component-extensions-with-background-pages")
             chrome_options.add_argument("--disable-default-apps")
             chrome_options.add_argument("--disable-client-side-phishing-detection")
@@ -439,8 +454,6 @@ def init_chrome_browser(
             chrome_options.add_argument("--no-first-run")
             chrome_options.add_argument("--safebrowsing-disable-auto-update")
             chrome_options.add_argument("--safebrowsing-disable-download-protection")
-            chrome_options.add_argument("--disable-features=TranslateUI")
-            chrome_options.add_argument("--disable-features=Translate")
             if is_first_init and attempt == 1:
                 logger.info("🔓 已配置瀏覽器允許不安全內容下載並關閉所有安全檢查", download_dir=download_dir)
 
