@@ -7,7 +7,7 @@ SeleniumPelican 使用現代化的 Python 工具鏈，支援 Windows、macOS、L
 ### 🔧 系統需求
 
 #### 必要軟體
-- **Python 3.8+** (建議 3.11+)
+- **Python 3.10+** (建議 3.11+)
 - **Google Chrome** 瀏覽器
 - **Git** 版本控制
 - **uv** 包管理工具

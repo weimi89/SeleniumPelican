@@ -242,8 +242,6 @@ class UnpaidScraper(ImprovedBaseScraper):
 
             # 找到最大的表格（通常是包含數據的主表格）
             for table in tables:
-                if not isinstance(table, Tag):
-                    continue
                 rows = table.find_all("tr")
                 if len(rows) > max_rows:
                     max_rows = len(rows)
@@ -260,8 +258,6 @@ class UnpaidScraper(ImprovedBaseScraper):
             rows = main_table.find_all("tr")
 
             for row_index, row in enumerate(rows):
-                if not isinstance(row, Tag):
-                    continue
                 row_data: List[str] = []
                 cells = row.find_all(["td", "th"])
 

@@ -44,8 +44,8 @@ if [ "$IS_GIT_REPO" = false ]; then
 
     # 步驟 1: 更新依賴
     echo "📋 步驟 1: 更新依賴套件"
-    echo "⬇️ 正在執行: uv sync --upgrade"
-    if uv sync --upgrade; then
+    echo "⬇️ 正在執行: uv sync"
+    if uv sync; then
         echo "✅ 依賴更新成功"
     else
         echo "❌ 依賴更新失敗"
@@ -80,6 +80,9 @@ else
     if [ "$HAS_UPDATES" = true ]; then
         echo ""
         echo "📋 步驟 2: 處理本地變更"
+
+        # uv.lock 以遠端版本為準；帶著本機改動拉取會發生衝突
+        git checkout -- uv.lock
 
         HAS_LOCAL_CHANGES=false
         if git status --porcelain | grep -q .; then
@@ -134,24 +137,19 @@ else
 
     NEEDS_DEPENDENCY_UPDATE=false
     if [ "$HAS_UPDATES" = true ]; then
-        # 檢查 pyproject.toml 是否有變更
-        if git diff HEAD~1 HEAD --name-only | grep -q "pyproject.toml"; then
-            echo "🔄 偵測到 pyproject.toml 變更，需要更新依賴"
-            NEEDS_DEPENDENCY_UPDATE=true
-        else
-            echo "ℹ️ pyproject.toml 無變更，跳過依賴更新"
-        fi
+        # uv sync 依 uv.lock 安裝，套件沒變時會立即結束，因此每次更新後都執行
+        NEEDS_DEPENDENCY_UPDATE=true
     else
         # 無程式碼更新時，詢問是否強制更新依賴
-        read -p "是否強制更新依賴套件？ (y/N): " choice
+        read -p "是否重新安裝依賴套件？ (y/N): " choice
         if [ "$choice" = "y" ] || [ "$choice" = "Y" ]; then
             NEEDS_DEPENDENCY_UPDATE=true
         fi
     fi
 
     if [ "$NEEDS_DEPENDENCY_UPDATE" = true ]; then
-        echo "⬇️ 正在執行: uv sync --upgrade"
-        if uv sync --upgrade; then
+        echo "⬇️ 正在執行: uv sync"
+        if uv sync; then
             echo "✅ 依賴更新成功"
         else
             echo "❌ 依賴更新失敗"

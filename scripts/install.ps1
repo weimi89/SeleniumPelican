@@ -21,13 +21,13 @@ try {
         Write-Host "✅ Python: $pythonVersion" -ForegroundColor Green
     } else {
         Write-Host "❌ Python 未安裝或無法執行" -ForegroundColor Red
-        Write-Host "請先安裝 Python 3.8+: https://www.python.org/" -ForegroundColor Yellow
+        Write-Host "請先安裝 Python 3.10+: https://www.python.org/" -ForegroundColor Yellow
         Read-Host "按 Enter 鍵繼續..."
         exit 1
     }
 } catch {
     Write-Host "❌ Python 未安裝或無法執行" -ForegroundColor Red
-    Write-Host "請先安裝 Python 3.8+: https://www.python.org/" -ForegroundColor Yellow
+    Write-Host "請先安裝 Python 3.10+: https://www.python.org/" -ForegroundColor Yellow
     Read-Host "按 Enter 鍵繼續..."
     exit 1
 }

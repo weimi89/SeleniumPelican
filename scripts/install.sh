@@ -62,7 +62,7 @@ elif command -v python &> /dev/null; then
     print_success "Python: $PYTHON_VERSION"
 else
     print_error "Python 未安裝或無法執行"
-    echo "請先安裝 Python 3.8+:"
+    echo "請先安裝 Python 3.10+:"
     echo "• Ubuntu/Debian: sudo apt install python3 python3-pip"
     echo "• CentOS/RHEL: sudo yum install python3 python3-pip"
     echo "• macOS: brew install python3"

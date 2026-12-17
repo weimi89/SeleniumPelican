@@ -60,8 +60,8 @@ if (-not $isGitRepo) {
     # 步驟 1: 更新依賴
     Write-Host "📋 步驟 1: 更新依賴套件" -ForegroundColor Yellow
     try {
-        Write-Host "⬇️ 正在執行: uv sync --upgrade" -ForegroundColor Blue
-        & uv sync --upgrade
+        Write-Host "⬇️ 正在執行: uv sync" -ForegroundColor Blue
+        & uv sync
         if ($LASTEXITCODE -eq 0) {
             Write-Host "✅ 依賴更新成功" -ForegroundColor Green
         } else {
@@ -102,6 +102,9 @@ if (-not $isGitRepo) {
     if ($hasUpdates) {
         Write-Host ""
         Write-Host "📋 步驟 2: 處理本地變更" -ForegroundColor Yellow
+
+        # uv.lock 以遠端版本為準；帶著本機改動拉取會發生衝突
+        & git checkout -- uv.lock
 
         $hasLocalChanges = $false
         try {
@@ -170,25 +173,19 @@ if (-not $isGitRepo) {
     $needsDependencyUpdate = $false
     try {
         if ($hasUpdates) {
-            # 檢查 pyproject.toml 是否有變更
-            $pyprojectChanged = & git diff HEAD~1 HEAD --name-only | Select-String "pyproject.toml"
-            if ($pyprojectChanged) {
-                Write-Host "🔄 偵測到 pyproject.toml 變更，需要更新依賴" -ForegroundColor Yellow
-                $needsDependencyUpdate = $true
-            } else {
-                Write-Host "ℹ️ pyproject.toml 無變更，跳過依賴更新" -ForegroundColor Blue
-            }
+            # uv sync 依 uv.lock 安裝，套件沒變時會立即結束，因此每次更新後都執行
+            $needsDependencyUpdate = $true
         } else {
             # 無程式碼更新時，詢問是否強制更新依賴
-            $choice = Read-Host "是否強制更新依賴套件？ (y/N)"
+            $choice = Read-Host "是否重新安裝依賴套件？ (y/N)"
             if ($choice -eq 'y' -or $choice -eq 'Y') {
                 $needsDependencyUpdate = $true
             }
         }
 
         if ($needsDependencyUpdate) {
-            Write-Host "⬇️ 正在執行: uv sync --upgrade" -ForegroundColor Blue
-            & uv sync --upgrade
+            Write-Host "⬇️ 正在執行: uv sync" -ForegroundColor Blue
+            & uv sync
             if ($LASTEXITCODE -eq 0) {
                 Write-Host "✅ 依賴更新成功" -ForegroundColor Green
             } else {

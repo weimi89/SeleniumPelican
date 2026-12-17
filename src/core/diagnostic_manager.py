@@ -314,7 +314,7 @@ class DiagnosticManager:
         """分析異常模式"""
         stats = self.statistics.get_statistics()
 
-        analysis = {
+        analysis: Dict[str, Any] = {
             "total_exceptions": stats["total_exceptions"],
             "unique_exception_types": len(stats["exception_types"]),
             "most_common_exception": None,

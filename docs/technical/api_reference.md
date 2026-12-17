@@ -664,7 +664,7 @@ class MonitoredScraper(BaseScraper):
 ### API 版本
 
 - **當前版本**: 2.0.0
-- **最小支援 Python**: 3.8
+- **最小支援 Python**: 3.10
 - **推薦 Python**: 3.11+
 
 ### 向前相容性
