@@ -7,13 +7,13 @@
 
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Optional, Tuple
 
+import psutil
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
@@ -143,57 +143,99 @@ def _check_version_compatibility(chrome_version: Optional[str], driver_version: 
     return chrome_version == driver_version
 
 
+# 本工具啟動的 ChromeDriver 會繼承此環境變數，清理遺留程序時以此認定歸屬；只看名稱會把同台主機上別的服務常駐的
+# chromedriver 一併結束。ChromeDriver 啟動 Chrome 時會清掉環境變數，Chrome 與其 Helper 改由命令列的 selenium_chrome_ user-data-dir 認定
+OWNER_ENV_MARKER = "SELENIUM_PLATFORM_BROWSER"
+
+
+class BrowserDisconnectedError(Exception):
+    """
+    帳號流程結束時 ChromeDriver／Chrome 已中斷。
+
+    此時的「無資料」或「只下載到一部分」都不可信，多帳號管理器收到後要重建瀏覽器並重跑該帳號。
+    """
+
+
+def _is_browser_process(proc: psutil.Process) -> bool:
+    """
+    ChromeDriver 或 Chrome／Chromium（含 Helper 子程序），只依程序名稱判斷。
+
+    不可比對整段命令列：名稱含 chrome 的一般程式（例如 chrome_worker.py）會被當成瀏覽器，
+    往上追父程序時越過它，把其他作業仍在用的 chromedriver 誤判為遺留而結束。
+    """
+    try:
+        name = proc.name().lower()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name.startswith(("chromedriver", "chrome", "chromium", "google chrome"))
+
+
+def _is_leftover_from_dead_run(proc: psutil.Process, current_user: str) -> bool:
+    """
+    前次執行被中斷後遺留的本工具瀏覽器程序（帶 OWNER_ENV_MARKER 或本工具的 user-data-dir）：
+    往上找第一個非瀏覽器的父程序，已不存在或已被系統收養（pid 1、systemd、launchd）才算遺留。
+
+    父程序還活著代表是同台主機上另一個抓取作業（其他站台、另一支爬蟲）正在用的瀏覽器，絕不能動。
+    """
+    try:
+        if proc.username() != current_user:
+            return False
+        if not _is_browser_process(proc):
+            return False
+        owned = "selenium_chrome_" in " ".join(proc.cmdline())
+        if not owned:
+            try:
+                owned = OWNER_ENV_MARKER in proc.environ()
+            except (psutil.AccessDenied, OSError):
+                owned = False
+        if not owned:
+            return False
+        node = proc
+        for _ in range(16):
+            parent = node.parent()
+            if parent is None:
+                return True
+            if _is_browser_process(parent):
+                node = parent
+                continue
+            return parent.pid == 1 or parent.name().lower() in ("systemd", "launchd", "init")
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    return False
+
+
 def _cleanup_headless_chrome() -> None:
     """
-    清理無頭模式的 Chrome 和 ChromeDriver 殘留進程
+    結束本程式啟動的 Chrome／ChromeDriver，以及前次執行中斷後遺留的孤兒程序。
 
-    只清理帶有 --headless 參數的 Chrome 進程，避免誤殺正常開啟的 Chrome 瀏覽器。
+    只認「本程序的子孫」與「已無父程序的遺留者」：同一台主機常有多個站台的抓取作業同時執行，
+    依名稱一律砍掉會讓別的作業的 ChromeDriver 消失，對方隨即出現 HTTPConnectionPool 連線被拒。
     """
     logger = get_logger("browser_utils")
     try:
-        if sys.platform == "win32":
-            try:
-                result = subprocess.run(
-                    ['wmic', 'process', 'where',
-                     "name='chrome.exe' and commandline like '%--headless%'",
-                     'get', 'processid'],
-                    capture_output=True, text=True, timeout=10
-                )
-                for line in result.stdout.strip().split('\n')[1:]:
-                    pid = line.strip()
-                    if pid and pid.isdigit():
-                        subprocess.run(['taskkill', '/F', '/PID', pid],
-                                       capture_output=True, timeout=5)
-            except Exception:
-                pass
-            try:
-                subprocess.run(['taskkill', '/F', '/IM', 'chromedriver.exe'],
-                               capture_output=True, timeout=5)
-            except Exception:
-                pass
-        else:
-            # macOS/Linux
-            try:
-                result = subprocess.run(
-                    ['pgrep', '-f', 'chrome.*--headless'],
-                    capture_output=True, text=True, timeout=10
-                )
-                for pid in result.stdout.strip().split('\n'):
-                    if pid and pid.isdigit():
-                        try:
-                            os.kill(int(pid), signal.SIGTERM)
-                        except (ProcessLookupError, PermissionError):
-                            pass
-            except Exception:
-                pass
-            try:
-                subprocess.run(['pkill', '-f', 'chromedriver'],
-                               capture_output=True, timeout=5)
-            except Exception:
-                pass
+        me = psutil.Process()
+        current_user = me.username()
+        targets = {p.pid: p for p in me.children(recursive=True) if _is_browser_process(p)}
+        for proc in psutil.process_iter():
+            if proc.pid not in targets and proc.pid != me.pid and _is_leftover_from_dead_run(proc, current_user):
+                targets[proc.pid] = proc
 
-        time.sleep(0.5)
+        procs = list(targets.values())
+        for proc in procs:
+            try:
+                proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        _, alive = psutil.wait_procs(procs, timeout=3)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
     except Exception as e:
+        # 清理失敗不應阻止主流程（新瀏覽器使用獨立的 user-data-dir，不會與殘留程序衝突）
         logger.debug(f"進程清理時發生錯誤（可忽略）: {e}")
 
 
@@ -336,6 +378,9 @@ def init_chrome_browser(
         logger.debug(f"🔍 檢測到 Chrome 版本: {chrome_version}")
     else:
         logger.warning("⚠️ 無法偵測 Chrome 版本，將直接嘗試啟動")
+
+    # 由本程序啟動的 ChromeDriver 會繼承此標記；清理遺留程序時據此判斷歸屬
+    os.environ[OWNER_ENV_MARKER] = "1"
 
     # 初始化 Chrome 瀏覽器（帶重試機制）
     for attempt in range(1, max_retries + 1):

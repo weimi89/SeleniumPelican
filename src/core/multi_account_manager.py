@@ -18,9 +18,31 @@ from dotenv import load_dotenv
 from ..utils.windows_encoding_utils import safe_print
 from ..utils.discord_notifier import DiscordNotifier
 from ..utils.email_notifier import EmailNotifier
-from .browser_utils import _cleanup_headless_chrome, cleanup_temp_user_data_dirs, init_chrome_browser, check_browser_health
+from .exceptions import AccountRunError
+from .browser_utils import (
+    BrowserDisconnectedError,
+    _cleanup_headless_chrome,
+    check_browser_health,
+    cleanup_temp_user_data_dirs,
+    init_chrome_browser,
+)
 from .logging_config import ScrapingLogger, get_logger, log_with_safe_print
 from .type_aliases import AccountConfig
+
+
+def _merge_downloads(*groups):
+    """
+    合併多次嘗試的下載清單，以檔名去重、保留最後一次的路徑。
+
+    檔名含帳號與單據識別，同名即同一份檔案；重試期間檔案可能已從工作目錄移到完成目錄，
+    以完整路徑去重會把同一份檔案算兩次，且留下已不存在的舊路徑。
+    """
+    merged = {}
+    for group in groups:
+        for item in group or []:
+            merged.pop(Path(str(item)).name, None)
+            merged[Path(str(item)).name] = item
+    return list(merged.values())
 
 
 def _setup_file_logger(function_name: str):
@@ -290,16 +312,29 @@ class MultiAccountManager:
                 if end_date is not None:
                     scraper_kwargs["end_date"] = end_date
 
+            # 瀏覽器中斷前已下載的檔案已在磁碟上；重試後不論成敗都要列入結果，否則報表與通知會少算
+            salvaged_downloads = []
+
             # 帳號執行（含重試機制）
             for retry in range(max_account_retries + 1):
+                scraper = None
                 try:
                     scraper = scraper_class(**scraper_kwargs)
 
                     # 共享模式：非首帳號需要先重置瀏覽器
                     if shared_browser and i > 1:
                         scraper.reset_for_new_account(username, password)
+                        # 重置時可能已重建瀏覽器，舊的已關閉；不同步的話帳號失敗後管理器仍拿著舊的
+                        shared_browser = scraper._shared_driver
+                        scraper_kwargs["shared_driver"] = shared_browser
 
                     downloads = scraper.run_full_process()
+
+                    if scraper.browser_lost:
+                        salvaged_downloads.extend(downloads or [])
+                        raise BrowserDisconnectedError("瀏覽器連線中斷: 流程結束時瀏覽器已無回應")
+
+                    downloads = _merge_downloads(salvaged_downloads, downloads)
 
                     # 更新共享瀏覽器引用
                     if shared_browser and scraper._shared_driver:
@@ -316,9 +351,18 @@ class MultiAccountManager:
 
                 except Exception as e:
                     error_str = str(e)
-                    is_retryable = any(kw in error_str for kw in [
+                    # 流程中可能已重建瀏覽器，同步最新引用（重試會另行重建，不重試時下一個帳號要用到）
+                    if shared_browser and scraper is not None and scraper._shared_driver:
+                        shared_browser = scraper._shared_driver
+                        scraper_kwargs["shared_driver"] = shared_browser
+                    if isinstance(e, AccountRunError):
+                        salvaged_downloads.extend(e.downloads)
+                    # 流程以失敗結束時瀏覽器若已中斷，失敗原因多半就是中斷本身（登入、導航都會跟著失敗），要重建後重跑
+                    browser_lost = scraper is not None and scraper.browser_lost
+                    is_retryable = isinstance(e, BrowserDisconnectedError) or browser_lost or any(kw in error_str for kw in [
                         'RemoteDisconnected', 'Connection aborted',
                         'ConnectionResetError', 'MaxRetryError',
+                        'ConnectionRefusedError', 'NewConnectionError', 'Max retries exceeded',
                         'WebDriverException', 'InvalidSessionIdException',
                         'NoSuchWindowException', 'no such session',
                         'chrome not reachable', '無法啟動 Chrome',
@@ -359,7 +403,7 @@ class MultiAccountManager:
                                 "success": False,
                                 "username": username,
                                 "error": error_str,
-                                "downloads": [],
+                                "downloads": _merge_downloads(salvaged_downloads),
                             }
                         )
                         break
@@ -381,7 +425,8 @@ class MultiAccountManager:
         # 分析結果
         successful_accounts = [r for r in results if r["success"]]
         failed_accounts = [r for r in results if not r["success"]]
-        total_downloads = sum(len(r["downloads"]) for r in successful_accounts)
+        # 失敗帳號在失敗前下載的檔案也在磁碟上，要算進總數
+        total_downloads = sum(len(r["downloads"]) for r in results)
 
         # 顯示統計
         self.logger.log_data_info(
@@ -413,8 +458,9 @@ class MultiAccountManager:
             for result in failed_accounts:
                 username = result["username"]
                 error = result.get("error", "未知錯誤")
+                partial = f"（已下載 {len(result['downloads'])} 個檔案）" if result.get("downloads") else ""
                 self.logger.error(
-                    f"   🔸 {username}: {error}", username=username, error=error
+                    f"   🔸 {username}: {error}{partial}", username=username, error=error
                 )
 
         # 保存詳細報告
@@ -467,7 +513,7 @@ class MultiAccountManager:
 
         # 收集所有下載的檔案清單（供 Discord 和 Email 通知使用）
         all_downloaded_files = []
-        for result in successful_accounts:
+        for result in results:
             username = result["username"]
             downloads = result.get("downloads", [])
             for download in downloads:

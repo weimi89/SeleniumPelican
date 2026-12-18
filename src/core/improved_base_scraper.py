@@ -65,6 +65,9 @@ class ImprovedBaseScraper(ABC):
         self._shared_driver = shared_driver
         self._owns_browser = shared_driver is None
 
+        # close() 時瀏覽器已中斷就設為 True，多帳號管理器據此重建瀏覽器並重跑此帳號
+        self.browser_lost = False
+
         # WebDriver 相關
         self.driver: Optional[WebDriver] = None
         self.waiter: Optional[SmartWaiter] = None
@@ -383,20 +386,15 @@ class ImprovedBaseScraper(ABC):
                 error_str = str(e).lower()
                 is_connection_error = any(kw in error_str for kw in [
                     "timed out", "read timeout", "connectionrefused",
-                    "newconnectionerror", "maxretryerror",
+                    "newconnectionerror", "maxretryerror", "max retries exceeded",
                 ])
                 if is_connection_error and attempt < max_retries:
                     self.logger.warning(
                         "🔄 偵測到 ChromeDriver 連線逾時，重新啟動瀏覽器..."
                     )
                     try:
-                        if self.driver:
-                            self.driver.quit()
-                    except Exception:
-                        pass
-                    try:
-                        self._init_browser()
-                        self.logger.info("✅ 瀏覽器重啟成功")
+                        # 不可用 _init_browser()：共享模式下它會取回剛關閉的共享 driver，之後的重試都打在失效的 session 上
+                        self._rebuild_browser()
                     except Exception as restart_e:
                         self.logger.error(f"❌ 瀏覽器重啟失敗: {restart_e}")
 
@@ -884,6 +882,11 @@ class ImprovedBaseScraper(ABC):
         self.username = username
         self.password = password
 
+        # 剛建立的 scraper 尚未取用共享瀏覽器；不先帶入，下一行會把活著的瀏覽器誤判為已死而每個帳號都重建
+        if self.driver is None and self._shared_driver:
+            self.driver, _ = self._shared_driver
+            self.waiter = create_smart_waiter(self.driver, Timeouts.DEFAULT_WAIT)
+
         if not self.is_browser_alive():
             self._rebuild_browser()
             return
@@ -900,6 +903,9 @@ class ImprovedBaseScraper(ABC):
 
     def close(self) -> None:
         """關閉瀏覽器並清理臨時目錄（共享模式下僅解除引用）"""
+        # 必須在解除引用或 quit() 之前判斷；之後就分不出流程中途瀏覽器是否已被終止
+        self.browser_lost = not self.is_browser_alive()
+
         if not self._owns_browser:
             self.logger.info("♻️ 共享瀏覽器模式，跳過關閉")
             self.driver = None

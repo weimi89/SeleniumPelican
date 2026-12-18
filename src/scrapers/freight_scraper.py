@@ -16,6 +16,7 @@ import openpyxl
 from selenium.webdriver.common.by import By
 
 from src.core.constants import Timeouts
+from src.core.exceptions import AccountRunError, DownloadError
 from src.core.improved_base_scraper import ImprovedBaseScraper
 from src.core.multi_account_manager import MultiAccountManager
 from src.core.type_aliases import DownloadResult
@@ -263,12 +264,11 @@ class FreightScraper(ImprovedBaseScraper):
                 driver=self.driver,
             )
 
-            self.logger.warning(
-                f"⚠️ 月份範圍設定過程中出現問題，但繼續執行: {e}",
-                operation="config",
-                diagnostic_report=diagnostic_report,
+            self.logger.log_operation_failure(
+                "月份範圍設定", e, diagnostic_report=diagnostic_report
             )
-            return True  # 即使失敗也返回True，讓流程繼續
+            # 繼續執行會以網站預設期間查詢，下載到非指定月份的資料卻回報成功
+            raise
 
     def get_freight_records(self) -> List[Dict[str, Any]]:
         """搜尋運費相關數據 - 基於wedi_selenium_scraper.py的邏輯但適配運費"""
@@ -505,7 +505,8 @@ class FreightScraper(ImprovedBaseScraper):
             self.logger.log_operation_failure(
                 "搜尋運費數據", e, diagnostic_report=diagnostic_report
             )
-            return records
+            # 回傳已找到的部分記錄會被當成完整結果，漏掉的發票不會出現在失敗清單
+            raise
 
     def download_excel_for_record(self, record: Dict[str, Any]) -> DownloadResult:
         """為特定運費記錄下載Excel檔案 - 修正stale element問題"""
@@ -586,8 +587,7 @@ class FreightScraper(ImprovedBaseScraper):
                 time.sleep(Timeouts.PAGE_LOAD)
             else:
                 # 不可改抓目前頁面的 data-fileblob：那是其他發票或清單的內容，會存成這張發票的檔名
-                self.logger.error(f"❌ 找不到發票號碼 {invoice_no} 的連結，無法下載")
-                return []
+                raise DownloadError(f"找不到發票號碼 {invoice_no} 的連結")
 
             record_id = record["record_id"]
             self.logger.info(f"✅ 已進入發票詳細頁面，準備提取數據...", operation="download")
@@ -781,8 +781,7 @@ class FreightScraper(ImprovedBaseScraper):
                                 return downloaded_files
 
                             else:
-                                self.logger.error(f"❌ data-fileblob 中沒有找到數據陣列")
-                                return []
+                                raise DownloadError("data-fileblob 中沒有數據陣列")
 
                         except json.JSONDecodeError as json_e:
                             self.logger.error(
@@ -790,27 +789,23 @@ class FreightScraper(ImprovedBaseScraper):
                                 error=str(json_e),
                             )
                             self.logger.info(f"   原始數據前500字元: {fileblob_data[:500]}")
-                            return []
+                            raise DownloadError(f"解析 data-fileblob JSON 失敗: {json_e}") from json_e
 
+                        except DownloadError:
+                            raise
                         except Exception as excel_e:
-                            self.logger.error(
-                                f"❌ 生成 Excel 檔案失敗: {excel_e}", error=str(excel_e)
-                            )
-                            return []
+                            raise DownloadError(f"生成 Excel 檔案失敗: {excel_e}") from excel_e
 
                     else:
-                        self.logger.error(f"❌ data-fileblob 屬性為空")
-                        return []
+                        raise DownloadError("data-fileblob 屬性為空")
 
                 else:
-                    self.logger.warning(f"⚠️ 未找到包含 data-fileblob 的元素")
-                    # 不拋出異常，返回空列表讓程式優雅處理
-                    return []
+                    raise DownloadError("頁面上沒有包含 data-fileblob 的元素")
 
+            except DownloadError:
+                raise
             except Exception as blob_e:
-                self.logger.error(f"❌ data-fileblob 提取失敗: {blob_e}", error=str(blob_e))
-                self.logger.info(f"🔄 程式無法提取數據，請檢查頁面是否正確載入")
-                return []
+                raise DownloadError(f"data-fileblob 提取失敗: {blob_e}") from blob_e
 
         except Exception as e:
             # 使用診斷管理器捕獲下載異常
@@ -832,7 +827,19 @@ class FreightScraper(ImprovedBaseScraper):
             self.logger.log_operation_failure(
                 "下載記錄", e, diagnostic_report=diagnostic_report
             )
-            return []
+            # 不可回傳空清單：呼叫端會把這筆當成成功，帳號被記為「成功、無資料」
+            raise
+
+    def _is_empty_freight_result(self) -> bool:
+        """目前頁面是否為查無資料的結果表：表頭含「發票號碼」，資料列只有小計／總計／合計"""
+        assert self.driver is not None, "WebDriver must be initialized"
+        summary_keywords = ("小計", "總計", "合計")
+        for table in self.driver.find_elements(By.TAG_NAME, "table"):
+            headers = [th.text.strip() for th in table.find_elements(By.TAG_NAME, "th")]
+            if "發票號碼" in headers:
+                data_rows = [tr for tr in table.find_elements(By.TAG_NAME, "tr") if tr.find_elements(By.TAG_NAME, "td")]
+                return all(any(k in tr.text for k in summary_keywords) for tr in data_rows)
+        return False
 
     def _return_to_invoice_list(self) -> None:
         """從發票詳細頁回到發票清單（重新導航並以相同月份查詢）"""
@@ -860,20 +867,17 @@ class FreightScraper(ImprovedBaseScraper):
             # 2. 登入
             login_success = self.login()
             if not login_success:
-                self.logger.log_operation_failure("登入", Exception("登入失敗"))
-                return []
+                raise AccountRunError("登入失敗")
 
             # 3. 導航到查詢頁面（基礎導航）
             nav_success = self.navigate_to_query()
             if not nav_success:
-                self.logger.log_operation_failure("基礎導航", Exception("導航失敗"))
-                return []
+                raise AccountRunError("導航至查詢頁面失敗")
 
             # 4. 導航到運費查詢頁面
             freight_nav_success = self.navigate_to_freight_page()
             if not freight_nav_success:
-                self.logger.log_operation_failure("運費頁面導航", Exception("導航失敗"))
-                return []
+                raise AccountRunError("導航至運費查詢頁面失敗")
 
             # 5. 設定月份範圍
             self.set_date_range()
@@ -882,10 +886,14 @@ class FreightScraper(ImprovedBaseScraper):
             records = self.get_freight_records()
 
             if not records:
-                self.logger.warning(f"⚠️ 帳號 {self.username} 沒有找到運費記錄")
+                # 查無資料時網站回一張表頭含「發票號碼」、只有小計列的結果表；不是這種表代表頁面異常，不可當成無資料
+                if not self._is_empty_freight_result():
+                    raise AccountRunError("沒有找到運費記錄，頁面也不是查無資料的空結果表")
+                self.logger.info(f"📭 帳號 {self.username} 查詢期間沒有運費記錄")
                 return []
 
             # 7. 下載每個記錄的Excel檔案
+            failed_records = []
             for index, record in enumerate(records):
                 try:
                     # 下載前一張發票後停在它的詳細頁，必須回到清單才找得到下一張的連結
@@ -899,14 +907,24 @@ class FreightScraper(ImprovedBaseScraper):
                         f"{record.get('record_id', 'unknown')} 失敗: {download_e}",
                         operation="download",
                     )
+                    failed_records.append(str(record.get("record_id", "unknown")))
                     continue
+
+            if failed_records:
+                raise AccountRunError(
+                    f"{len(failed_records)}/{len(records)} 筆發票下載失敗: {', '.join(failed_records)}",
+                    downloads=all_downloads,
+                )
 
             self.logger.info(f"🎉 帳號 {self.username} 自動化流程完成！")
             return all_downloads
 
+        except AccountRunError as e:
+            self.logger.error(f"💥 帳號 {self.username} 流程未完成: {e}")
+            raise
         except Exception as e:
-            self.logger.info(f"💥 帳號 {self.username} 流程執行失敗: {e}", error=str(e))
-            return all_downloads
+            self.logger.error(f"💥 帳號 {self.username} 流程執行失敗: {e}", error=str(e))
+            raise AccountRunError(f"流程執行失敗: {e}", downloads=all_downloads) from e
         finally:
             self.close()
 

@@ -18,6 +18,7 @@ from bs4 import BeautifulSoup, Tag
 from selenium.webdriver.common.by import By
 
 from src.core.constants import Timeouts
+from src.core.exceptions import AccountRunError, DataError
 from src.core.improved_base_scraper import ImprovedBaseScraper
 from src.core.multi_account_manager import MultiAccountManager
 from src.utils.windows_encoding_utils import check_pythonunbuffered
@@ -212,13 +213,11 @@ class UnpaidScraper(ImprovedBaseScraper):
                 driver=self.driver,
             )
 
-            self.logger.warning(
-                f"⚠️ 結束時間設定過程中出現問題，但繼續執行: {e}",
-                error=str(e),
-                continue_execution=True,
-                diagnostic_report=diagnostic_report,
+            self.logger.log_operation_failure(
+                "結束時間設定", e, diagnostic_report=diagnostic_report
             )
-            return True  # 即使失敗也返回True，讓流程繼續
+            # 繼續執行會以網站預設時間查詢，下載到非指定日期的資料卻回報成功
+            raise
 
     def extract_table_data_to_excel(self) -> Optional[str]:
         """直接從HTML表格提取數據並轉換為Excel檔案"""
@@ -247,8 +246,11 @@ class UnpaidScraper(ImprovedBaseScraper):
                     max_rows = len(rows)
                     main_table = table
 
-            if not main_table or max_rows < 2:  # 至少要有表頭和一行數據
-                self.logger.error("❌ 未找到包含數據的表格", max_rows=max_rows)
+            # 查無資料時網站仍會回表頭；連一列都沒有代表頁面異常（例如未載入查詢結果），不可當成無資料
+            if not main_table or max_rows == 0:
+                raise DataError("頁面上沒有任何表格列，查詢結果未載入")
+            if max_rows < 2:
+                self.logger.info("📭 查詢結果只有表頭，跳過下載", max_rows=max_rows)
                 return None
 
             self.logger.info(f"✅ 找到主要數據表格，共 {max_rows} 行", table_rows=max_rows)
@@ -279,8 +281,7 @@ class UnpaidScraper(ImprovedBaseScraper):
                         )
 
             if not table_data:
-                self.logger.error("❌ 表格中沒有找到數據")
-                return None
+                raise DataError("表格中沒有可讀取的內容")
 
             # 檢查實際數據筆數（排除表頭和彙總行如小計、總計）
             summary_keywords = ["小計", "總計", "合計"]
@@ -407,7 +408,8 @@ class UnpaidScraper(ImprovedBaseScraper):
                 username=self.username,
                 end_date=self.end_date,
             )
-            return None
+            # 回傳 None 會被當成「沒有可下載的數據」，寫檔或解析失敗的帳號被記為成功、無資料
+            raise
 
     def run_full_process(self) -> List[str]:
         """執行完整的自動化流程"""
@@ -427,20 +429,17 @@ class UnpaidScraper(ImprovedBaseScraper):
             # 2. 登入
             login_success = self.login()
             if not login_success:
-                self.logger.log_operation_failure("登入", Exception("登入失敗"))
-                return []
+                raise AccountRunError("登入失敗")
 
             # 3. 導航到查詢頁面（基礎導航）
             nav_success = self.navigate_to_query()
             if not nav_success:
-                self.logger.log_operation_failure("基礎導航", Exception("導航失敗"))
-                return []
+                raise AccountRunError("導航至查詢頁面失敗")
 
             # 4. 導航到運費未請款明細頁面
             unpaid_nav_success = self.navigate_to_unpaid_freight_page()
             if not unpaid_nav_success:
-                self.logger.log_operation_failure("運費未請款明細頁面導航", Exception("頁面導航失敗"))
-                return []
+                raise AccountRunError("導航至運費未請款明細頁面失敗")
 
             # 5. 設定結束時間（當日）
             self.set_end_date()
@@ -464,9 +463,12 @@ class UnpaidScraper(ImprovedBaseScraper):
 
             return all_downloads
 
+        except AccountRunError as e:
+            self.logger.error(f"💥 帳號 {self.username} 流程未完成: {e}")
+            raise
         except Exception as e:
             self.logger.log_operation_failure("流程執行", e)
-            return all_downloads
+            raise AccountRunError(f"流程執行失敗: {e}", downloads=all_downloads) from e
         finally:
             self.close()
 

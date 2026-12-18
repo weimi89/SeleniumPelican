@@ -20,6 +20,19 @@ class ScrapingError(Exception):
         return self.message
 
 
+class AccountRunError(ScrapingError):
+    """
+    帳號流程未完成：登入失敗、導航失敗、流程中途出錯，或有記錄下載失敗。
+
+    爬蟲必須以此回報，不可回傳空清單——空清單會被多帳號管理器記為「成功、無資料」。
+    downloads 為失敗前已下載到磁碟的檔案，管理器要列入結果。
+    """
+
+    def __init__(self, message: str, downloads: Optional[List[Any]] = None) -> None:
+        super().__init__(message)
+        self.downloads = list(downloads or [])
+
+
 class LoginError(ScrapingError):
     """登入相關異常"""
 
@@ -130,6 +143,18 @@ class DownloadError(ScrapingError):
     ) -> None:
         details = {"file_path": file_path, "download_url": download_url, **kwargs}
         super().__init__(message, details)
+
+
+class PartialDownloadError(DownloadError):
+    """
+    一筆記錄底下有多個檔案，部分下載失敗。
+
+    downloads 為已成功下載的檔案，呼叫端要併入帳號結果；不可只回傳成功的部分，否則失敗的檔案不會出現在任何清單。
+    """
+
+    def __init__(self, message: str, downloads: Optional[List[Any]] = None) -> None:
+        super().__init__(message)
+        self.downloads = list(downloads or [])
 
 
 class FileOperationError(DownloadError):

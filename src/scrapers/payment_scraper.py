@@ -29,6 +29,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from src.core.constants import Timeouts
 
 # 新架構模組
+from src.core.exceptions import AccountRunError, DownloadError, PartialDownloadError
 from src.core.improved_base_scraper import ImprovedBaseScraper
 from src.core.multi_account_manager import MultiAccountManager
 from src.core.type_aliases import DownloadResult, RecordDict, RecordList
@@ -191,14 +192,11 @@ class PaymentScraper(ImprovedBaseScraper):
                 driver=self.driver,
             )
 
-            self.logger.warning(
-                "⚠️ 日期範圍設定過程中出現問題，但繼續執行",
-                error=str(e),
-                operation="set_date_range",
-                continue_execution=True,
-                diagnostic_report=diagnostic_report,
+            self.logger.log_operation_failure(
+                "日期範圍設定", e, diagnostic_report=diagnostic_report
             )
-            return True  # 即使失敗也返回True，讓流程繼續
+            # 繼續執行會以網站預設期間查詢，下載到非指定日期的資料卻回報成功
+            raise
 
     def get_payment_records(self) -> RecordList:
         """直接在iframe中搜尋代收貨款相關數據 - 使用wedi_selenium_scraper.py的邏輯"""
@@ -324,7 +322,8 @@ class PaymentScraper(ImprovedBaseScraper):
             self.logger.log_operation_failure(
                 "搜尋代收貨款數據", e, diagnostic_report=diagnostic_report
             )
-            return records
+            # 回傳已找到的部分記錄會被當成完整結果，漏掉的匯款不會出現在失敗清單
+            raise
 
     def download_excel_for_record(self, record: RecordDict) -> DownloadResult:
         """為特定記錄下載Excel檔案 - 使用wedi_selenium_scraper.py的完整邏輯"""
@@ -586,6 +585,7 @@ class PaymentScraper(ImprovedBaseScraper):
                         return []
 
                     # 分別處理每個匯款記錄 - 使用多視窗方式
+                    failed_payments = []
                     for i, payment_info in enumerate(payment_data):
                         payment_no = payment_info["payment_no"]
                         remittance_date = payment_info["remittance_date"]
@@ -775,6 +775,7 @@ class PaymentScraper(ImprovedBaseScraper):
                                             # 如果新視窗導航失敗，切換回主視窗並使用原方法
                                             self.driver.close()
                                             self.driver.switch_to.window(main_window)
+                                            failed_payments.append(payment_no)
                                             continue
                                 else:
                                     # 普通連結可以直接在新視窗中開啟
@@ -800,6 +801,8 @@ class PaymentScraper(ImprovedBaseScraper):
                                 )
                                 if download_success:
                                     downloaded_files.append(download_success)
+                                else:
+                                    failed_payments.append(payment_no)
 
                                 # 關閉新視窗並回到主視窗
                                 self.driver.close()
@@ -822,6 +825,7 @@ class PaymentScraper(ImprovedBaseScraper):
 
                             else:
                                 self.logger.warning(f"⚠️ 找不到匯款編號 {payment_no} 的連結")
+                                failed_payments.append(payment_no)
 
                         except Exception as link_e:
                             self.logger.warning(
@@ -835,29 +839,30 @@ class PaymentScraper(ImprovedBaseScraper):
                                     self.driver.switch_to.window(main_window)
                             except WebDriverException:
                                 pass
+                            failed_payments.append(payment_no)
                             continue
+
+                    if failed_payments:
+                        raise PartialDownloadError(
+                            f"{len(failed_payments)}/{len(payment_data)} 筆匯款明細下載失敗: {', '.join(failed_payments)}",
+                            downloads=downloaded_files,
+                        )
 
                     # 處理完所有連結後返回
                     return downloaded_files
 
                 else:
-                    # 檢查頁面是否顯示查無資料的提示
-                    try:
-                        page_text = self.driver.find_element(By.TAG_NAME, "body").text
-                        no_data_keywords = ["查無資料", "無符合", "沒有資料", "0 筆", "無相關"]
-                        if any(kw in page_text for kw in no_data_keywords):
-                            self.logger.info("📭 查詢結果為 0 筆，此日期範圍無匯款資料")
-                        else:
-                            self.logger.error("❌ 沒有找到匯款編號連結")
-                    except Exception:
-                        self.logger.error("❌ 沒有找到匯款編號連結")
+                    # 查無資料時網站只回一張表頭含「匯款編號」、沒有任何資料列的結果表，不會顯示「查無資料」字樣；
+                    # 連結找不到且也不是這種空結果表，代表頁面異常，不可當成無資料
+                    if not self._is_empty_payment_result():
+                        raise DownloadError("沒有找到匯款編號連結，頁面也不是查無資料的空結果表")
+                    self.logger.info("📭 查詢結果為 0 筆，此日期範圍無匯款資料")
                     return downloaded_files
 
+            except DownloadError:
+                raise
             except Exception as date_e:
-                self.logger.warning(
-                    f"⚠️ 填入查詢日期失敗: {date_e}", error="{date_e}", operation="search"
-                )
-                return downloaded_files
+                raise DownloadError(f"填入查詢日期失敗: {date_e}") from date_e
 
             # 尋找並點擊匯出xlsx按鈕（僅在未透過匯款編號連結下載時使用）
             try:
@@ -909,9 +914,7 @@ class PaymentScraper(ImprovedBaseScraper):
                         self.logger.info(f"✅ 已重命名為: {new_name}")
 
             except Exception as e:
-                self.logger.warning(
-                    f"⚠️ xlsx下載失敗: {e}", error="{e}", operation="download"
-                )
+                raise DownloadError(f"xlsx 下載失敗: {e}") from e
 
             # 保持在iframe中，不切換回主frame
             return downloaded_files
@@ -934,7 +937,18 @@ class PaymentScraper(ImprovedBaseScraper):
             self.logger.log_operation_failure(
                 "下載記錄", e, diagnostic_report=diagnostic_report
             )
-            return []
+            # 不可回傳空清單：呼叫端會把這筆當成成功，帳號被記為「成功、無資料」
+            raise
+
+    def _is_empty_payment_result(self) -> bool:
+        """目前頁面是否為查無資料的結果表：表頭含「匯款編號」且沒有任何資料列"""
+        assert self.driver is not None, "WebDriver must be initialized"
+        for table in self.driver.find_elements(By.TAG_NAME, "table"):
+            headers = [th.text.strip() for th in table.find_elements(By.TAG_NAME, "th")]
+            if "匯款編號" in headers:
+                data_rows = [tr for tr in table.find_elements(By.TAG_NAME, "tr") if tr.find_elements(By.TAG_NAME, "td")]
+                return not data_rows
+        return False
 
     def refill_query_conditions(self) -> None:
         """在新視窗中重新填入查詢條件"""
@@ -1272,14 +1286,12 @@ class PaymentScraper(ImprovedBaseScraper):
             # 2. 登入
             login_success = self.login()
             if not login_success:
-                self.logger.log_operation_failure(f"帳號 {self.username} 登入", "登入失敗")
-                return []  # 登入失敗,返回空列表
+                raise AccountRunError("登入失敗")
 
             # 3. 導航到查詢頁面
             nav_success = self.navigate_to_query()
             if not nav_success:
-                self.logger.log_operation_failure(f"帳號 {self.username} 導航", "導航失敗")
-                return []  # 導航失敗,返回空列表
+                raise AccountRunError("導航至查詢頁面失敗")
 
             # 4. 先設定日期範圍（雖然可能找不到輸入框）
             self.set_date_range()
@@ -1288,29 +1300,41 @@ class PaymentScraper(ImprovedBaseScraper):
             records = self.get_payment_records()
 
             if not records:
-                self.logger.warning(f"⚠️ 帳號 {self.username} 沒有找到付款記錄")
-                return []  # 沒有記錄,返回空列表
+                # records 是查詢選單的連結，不是匯款資料；找不到代表頁面異常，查無匯款會在下載階段判斷
+                raise AccountRunError("找不到代收貨款查詢連結")
 
             # 6. 下載每個記錄的Excel檔案
+            failed_records = []
             for record in records:
                 try:
                     downloads = self.download_excel_for_record(record)
                     all_downloads.extend(downloads)
                 except Exception as download_e:
+                    all_downloads.extend(getattr(download_e, "downloads", []))
                     self.logger.warning(
                         f"⚠️ 帳號 {self.username} 下載記錄 "
                         f"{record.get('payment_no', 'unknown')} 失敗: {download_e}",
                         operation="download",
                     )
+                    failed_records.append(str(record.get("payment_no", "unknown")))
                     continue
+
+            if failed_records:
+                raise AccountRunError(
+                    f"{len(failed_records)}/{len(records)} 筆匯款明細下載失敗: {', '.join(failed_records)}",
+                    downloads=all_downloads,
+                )
 
             self.logger.info(f"🎉 帳號 {self.username} 自動化流程完成！")
 
             return all_downloads
 
+        except AccountRunError as e:
+            self.logger.error(f"💥 帳號 {self.username} 流程未完成: {e}")
+            raise
         except Exception as e:
-            self.logger.info(f"💥 帳號 {self.username} 流程執行失敗: {e}", error="{e}")
-            return all_downloads  # 返回已下載的檔案列表,即使發生錯誤
+            self.logger.error(f"💥 帳號 {self.username} 流程執行失敗: {e}", error=str(e))
+            raise AccountRunError(f"流程執行失敗: {e}", downloads=all_downloads) from e
         finally:
             self.close()
 
